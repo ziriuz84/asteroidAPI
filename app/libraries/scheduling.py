@@ -1,10 +1,19 @@
-import asyncio
+"""Observation utilities: MPC HTTP clients, HTML scrape, NEOCP catalog, astroquery ephemeris.
+
+Uses UTC (:class:`~datetime.UTC`) for "now" when computing ephemeris and alt/az.
+Network or parsing failures against MPC or 7timer are raised as
+:class:`fastapi.HTTPException` (502 for upstream faults; 400 for invalid stepping).
+"""
+
 import datetime
 import gettext
+import logging
+from datetime import UTC
 
 import httpx
 import requests
 from astroplan import Observer
+from fastapi import HTTPException
 from astropy import units as u
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.table import QTable
@@ -15,6 +24,11 @@ from bs4 import BeautifulSoup
 # from asteroidpy import configuration
 
 _ = gettext.gettext
+
+logger = logging.getLogger(__name__)
+
+# Default read timeout for MPC HTTPS calls (seconds).
+REQUEST_TIMEOUT_S = 90
 
 cloudcover_dict = {
     1: "0%-6%",
@@ -93,17 +107,21 @@ wind10m_speed_dict = {
 
 
 async def httpx_get(url, payload, return_type):
-    """
-    Returns result from get query
+    """Async GET via httpx; returns ``[body, status_code]``.
 
-    Args:
-      url(string): the url to be queried
-      payload(dictionary of strings): the payload of the query
-      return_type(string): the type of formatted return
+    Parameters
+    ----------
+    url : str
+        Request URL.
+    payload : dict
+        Query string parameters.
+    return_type : str
+        ``"json"`` to decode JSON, anything else returns text.
 
-    Returns:
-      array: The result of query and status code of the response
-
+    Returns
+    -------
+    list
+        ``[parsed_or_text, status_code]``.
     """
     async with httpx.AsyncClient() as client:
         r = await client.get(url, params=payload)
@@ -114,17 +132,17 @@ async def httpx_get(url, payload, return_type):
 
 
 async def httpx_post(url, payload, return_type):
-    """
-    Returns result from post query
+    """Async POST (form body) via httpx; returns ``[body, status_code]``.
 
-    Args:
-      url(string): the url to be queried
-      payload(dictionary of strings): the payload of the query
-      return_type(string): the type of formatted return
+    Parameters
+    ----------
+    url, payload, return_type
+        Same semantics as :func:`httpx_get`.
 
-    Returns:
-      array: The result of query and status code of the response
-
+    Returns
+    -------
+    list
+        ``[parsed_or_text, status_code]``.
     """
     async with httpx.AsyncClient() as client:
         r = await client.post(url, data=payload)
@@ -135,18 +153,19 @@ async def httpx_post(url, payload, return_type):
 
 
 def weather_time(time_init, deltaT):
-    """
+    """Format a 7timer ``init`` timestamp string plus hour offset as local label.
 
     Parameters
     ----------
-    time_init : string
-        The start time of weather forecast
+    time_init : str
+        Compact datetime ``YYYYMMDDHH`` from the API ``init`` field.
     deltaT : int
-        The time from start time
+        Hours after ``time_init`` (from each ``dataseries`` ``timepoint``).
 
     Returns
     -------
-
+    str
+        Human-readable ``DD/MM HH:MM`` (naive local aggregation as returned by 7timer).
     """
     time_start = datetime.datetime(
         int(time_init[0:4]),
@@ -159,22 +178,39 @@ def weather_time(time_init, deltaT):
 
 
 def weather(config):
-    """Prints Weather forecast up to 72 hours
+    """Fetch 7timer astro forecast, assemble an :class:`astropy.table.QTable`, log it.
 
-    Parameters
-    ----------
-    config : Configparser
-        the Configparser object with configuration option
+    ``config`` must expose ``['Observatory']['latitude']`` and ``['longitude']``.
 
-    Returns
-    -------
+    Raises
+    ------
+    fastapi.HTTPException
+        If the HTTP request fails, the body is not JSON, or ``dataseries`` is invalid.
 
+    Note
+    ----
+    Not wired to a FastAPI route; intended for scripts or future endpoint use.
     """
     # configuration.load_config(config)
     lat, long = config["Observatory"]["latitude"], config["Observatory"]["longitude"]
     payload = {"lon": long, "lat": lat, "product": "astro", "output": "json"}
-    r = requests.get("http://www.7timer.info/bin/api.pl", params=payload)
-    weather_forecast = r.json()
+    try:
+        r = requests.get(
+            "https://www.7timer.info/bin/api.pl", params=payload, timeout=30
+        )
+        r.raise_for_status()
+    except requests.RequestException as exc:
+        logger.exception("7timer weather request failed")
+        raise HTTPException(
+            status_code=502, detail="Weather service request failed."
+        ) from exc
+    try:
+        weather_forecast = r.json()
+    except ValueError as exc:
+        logger.exception("7timer returned non-JSON body")
+        raise HTTPException(
+            status_code=502, detail="Weather service returned invalid data."
+        ) from exc
     table = QTable(
         [[""], [""], [""], [""], [""], [""], [""], [""], [""]],
         names=(
@@ -207,23 +243,23 @@ def weather(config):
             ]
         )
     table.remove_row(0)
-    print(table)
-    print("\n\n\n\n")
+    logger.info("Weather forecast:\n%s", table)
 
 
 def skycoord_format(coord, coordid):
-    """Formats coordinates as described in coordid
+    """Turn MPC table sexagesimal tokens into an :class:`astropy.coordinates.SkyCoord` string.
 
     Parameters
     ----------
-    coord : string
-        the coordinates to be formatted
-    coordid : string
-        the format
+    coord : str
+        Space-separated ``H M S`` components from the HTML table.
+    coordid : str
+        ``"ra"`` for hour-angle style, ``"dec"`` for degrees with sign implied by cells.
 
     Returns
     -------
-
+    str
+        One sexagesimal fragment, e.g. ``12h30m0s`` or ``+15d0m0s``, for :class:`~astropy.coordinates.SkyCoord`.
     """
     temp = coord.split()
     if coordid == "ra":
@@ -233,21 +269,27 @@ def skycoord_format(coord, coordid):
 
 
 def is_visible(config, coord, time):
-    """Compare object's coordinates with Virtual Horizon to find if it's visible
+    """Whether the object is above the horizon at ``time`` (placeholder implementation).
+
+    Expects ``config`` with ``latitude``, ``longitude``, and ``height`` (meters). Used for MPC
+    whatsup rows with :class:`~astropy.time.Time`.
+
+    .. note::
+       Horizon masking is currently disabled; the function returns ``True`` when parsing succeeds.
+       Previously commented code referred to a per-azimuth altitude mask.
 
     Parameters
     ----------
-    config : Configparser
-        the configparser object with configuration options
-    coord : SkyCoord or array of strings
-        Coordinate to control
-    time : Time
-        time of the observation
+    config : object
+        Observer: ``latitude``, ``longitude``, ``height``.
+    coord : SkyCoord or list of str
+        Passed-through RA/Dec table cells or a coordinate.
+    time : astropy.time.Time
+        Observation instant.
 
     Returns
     -------
-
-
+    bool
     """
     location = EarthLocation.from_geodetic(
         lat=float(config.latitude) * u.deg,
@@ -291,22 +333,46 @@ def is_visible(config, coord, time):
 
 
 async def observing_target_list_scraper(url, payload):
-    """
+    """POST to MPC whatsup, parse the HTML table into rows of stripped cell strings.
 
     Parameters
     ----------
-    url : string
-        the url to scrape
-    payload : dictionary of strings
-        the payload of the request
+    url : str
+        Full URL to the whatsup endpoint.
+    payload : ObjectTargetListPayload | dict
+        Form fields; Pydantic models are converted with :meth:`~pydantic.BaseModel.model_dump`.
 
     Returns
     -------
+    list[list[str]]
+        Rows of table cells (may include a header row).
 
+    Raises
+    ------
+    fastapi.HTTPException
+        On non-success HTTP status, or if the expected table layout is missing.
     """
-    r = requests.post(url, params=payload)
-    soup = BeautifulSoup(r.content, "lxml")
+    params = payload.model_dump() if hasattr(payload, "model_dump") else payload
+    try:
+        r = requests.post(url, params=params, timeout=REQUEST_TIMEOUT_S)
+        r.raise_for_status()
+    except requests.RequestException as exc:
+        logger.exception("MPC whatsup HTTP request failed")
+        raise HTTPException(
+            status_code=502,
+            detail="Minor Planet Center (whatsup) request failed.",
+        ) from exc
+    soup = BeautifulSoup(r.content, "html.parser")
     tables = soup.find_all("table")
+    if len(tables) < 4:
+        logger.error(
+            "MPC whatsup: unexpected HTML (found %s tables, need at least 4)",
+            len(tables),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected response from Minor Planet Center (whatsup).",
+        )
     table = tables[3]
     headerstag = table.find_all("th")
     headers = []
@@ -326,18 +392,22 @@ async def observing_target_list_scraper(url, payload):
 
 
 async def observing_target_list(payload):
-    """Prints Observing target list from MPC
+    """Build a list of candidate targets from MPC whatsup for the observer/time window.
 
     Parameters
     ----------
-    payload : dictionary of strings
-        the payload of parameters
-    config :
-
+    payload : ObjectTargetListPayload
+        Form parameters including observer lat/lon, datetime, and object class.
 
     Returns
     -------
+    list[dict]
+        Each dict has ``designation``, ``magnitude``, ``ra``, ``dec``, ``altitude`` strings.
 
+    Raises
+    ------
+    fastapi.HTTPException
+        Propagated from :func:`observing_target_list_scraper` on transport or HTML errors.
     """
     results = []
     data = await observing_target_list_scraper(
@@ -364,30 +434,49 @@ async def observing_target_list(payload):
 
 
 def neocp_confirmation(payload):
-    """Prints NEOcp visible at the moment
+    """Download NEOCP JSON from MPC and add topocentric altitude for the observer at UTC now.
+
+    ``payload.min_score``, ``max_magnitude``, etc. are reserved for future filtering
+    (see commented logic in the function body).
 
     Parameters
     ----------
-    config : Configparser
-        the Configparser object with configuration option
-    min_score : int
-        The minimum score to query
-    max_magnitude : int
-        The maximum magnitude to query
-    min_altitude : int
-        The minimum altitude of the object
+    payload : NeocpConfirmationPayload
+        Observer location and magnitude bounds.
 
     Returns
     -------
+    list[dict]
+        One dict per MPC row with keys including ``Temp_Desig``, ``Score``, coordinates, ``Alt.``, etc.
 
+    Raises
+    ------
+    fastapi.HTTPException
+        If the JSON cannot be downloaded or parsed.
     """
     # configuration.load_config(config)
-    r = requests.get("https://www.minorplanetcenter.net/Extended_Files/neocp.json")
-    data = r.json()
+    try:
+        r = requests.get(
+            "https://www.minorplanetcenter.net/Extended_Files/neocp.json",
+            timeout=REQUEST_TIMEOUT_S,
+        )
+        r.raise_for_status()
+    except requests.RequestException as exc:
+        logger.exception("NEOCP JSON download failed")
+        raise HTTPException(
+            status_code=502, detail="Could not download NEOCP data from MPC."
+        ) from exc
+    try:
+        data = r.json()
+    except ValueError as exc:
+        logger.exception("NEOCP response was not valid JSON")
+        raise HTTPException(
+            status_code=502, detail="Invalid NEOCP response from MPC."
+        ) from exc
     lat = payload.location.latitude
     long = payload.location.longitude
     location = EarthLocation.from_geodetic(lon=float(long), lat=float(lat))
-    observing_date = Time(datetime.datetime.utcnow())
+    observing_date = Time(datetime.datetime.now(UTC))
     altaz = AltAz(location=location, obstime=observing_date)
     result = []
     for item in data:
@@ -415,16 +504,19 @@ def neocp_confirmation(payload):
 
 
 def twilight_times(payload):
-    """Returns twilight times for a given location
+    """Next astronomical, nautical, and civil twilight times (morning/evening) at the site.
+
+    Uses :class:`astroplan.Observer` with "now" in UTC.
 
     Parameters
     ----------
-    config : Configparser
-        the Configparser object with configuration option
+    payload : ObserverCoordinates
+        Observer latitude (deg), longitude (deg), altitude (m).
 
     Returns
     -------
-
+    dict[str, str]
+        ISO-like strings for ``AstroM``, ``AstroE``, ``CivilM``, ``CivilE``, ``NautiM``, ``NautiE``.
     """
     # configuration.load_config(config)
     location = EarthLocation.from_geodetic(
@@ -433,7 +525,7 @@ def twilight_times(payload):
         float(payload.altitude) * u.m,
     )
     observer = Observer(name="generic", location=location)
-    observing_date = Time(datetime.datetime.utcnow())
+    observing_date = Time(datetime.datetime.now(UTC))
     result = {
         "AstroM": observer.twilight_morning_astronomical(
             observing_date, which="next"
@@ -454,21 +546,21 @@ def twilight_times(payload):
             observing_date, which="next"
         ).to_value("iso"),
     }
-    print(result)
     return result
 
 
 def sun_moon_ephemeris(payload):
-    """Returns the Sun and Moon ephemeris
+    """Sun and Moon rise/set times and Moon illumination at UTC now for the observer.
 
     Parameters
     ----------
-    config : Configparser
-        the Configparser object with configuration option
+    payload : ObserverCoordinates
+        Observer latitude (deg), longitude (deg), altitude (m).
 
     Returns
     -------
-
+    dict
+        ``Sunrise``, ``Sunset``, ``Moonrise``, ``Moonset`` as ISO strings; ``MoonIll`` from astroplan.
     """
     # configuration.load_config(config)
     location = EarthLocation.from_geodetic(
@@ -477,7 +569,7 @@ def sun_moon_ephemeris(payload):
         float(payload.altitude) * u.m,
     )
     observer = Observer(name="generic", location=location)
-    observing_date = Time(datetime.datetime.utcnow())
+    observing_date = Time(datetime.datetime.now(UTC))
     result = {
         "Sunrise": observer.sun_rise_time(observing_date, which="next").to_value("iso"),
         "Sunset": observer.sun_set_time(observing_date, which="next").to_value("iso"),
@@ -491,22 +583,22 @@ def sun_moon_ephemeris(payload):
 
 
 def object_ephemeris(payload):
-    """Search Object ephemeris with astroquery
+    """MPC ephemeris via :func:`astroquery.mpc.MPC.get_ephemeris`, as list-of-rows.
 
     Parameters
     ----------
-    config : Configparser
-        the configparser object with configuration option
-    object_name : string
-        the object name
-    stepping : string
-        steps between points
+    payload : ObjectEphemerisPayload
+        Observer location, target designation, and step (``m``/``h``/``d``/``w``).
 
     Returns
     -------
-    QTable:
-        the ephemeris table
+    list
+        Rows of scalar values (dates formatted ``YYYY-MM-DD HH:MM:SS`` in the table).
 
+    Raises
+    ------
+    fastapi.HTTPException
+        400 if stepping is invalid, 502 if MPC/astroquery fails.
     """
     location = EarthLocation.from_geodetic(
         float(payload.location.longitude) * u.deg,
@@ -522,10 +614,19 @@ def object_ephemeris(payload):
     elif payload.stepping == "w":
         step = "7d"
     else:
-        print(_("Wrong code"))
-    eph = MPC.get_ephemeris(
-        str(payload.object_name), location=location, step=step, number=30
-    )
+        logger.warning("%s", _("Wrong stepping code"))
+        raise HTTPException(
+            status_code=400, detail="Invalid ephemeris stepping interval."
+        )
+    try:
+        eph = MPC.get_ephemeris(
+            str(payload.object_name), location=location, step=step, number=30
+        )
+    except Exception as exc:
+        logger.exception("MPC ephemeris query failed for %s", payload.object_name)
+        raise HTTPException(
+            status_code=502, detail="MPC ephemeris query failed."
+        ) from exc
     eph["Date"] = eph["Date"].strftime("%Y-%m-%d %H:%M:%S")
     # eph["Date"] = eph["Date"].to_datetime()
     return eph.as_array().tolist()
