@@ -1,10 +1,2 @@
-fastapi[all]
-pytest
-requests
-asyncio
-httpx
-astroplan
-astropy
-bs4
-astroquery
-lxml
+# Editable install with runtime + dev deps (pytest). Prefer: pip install -e ".[dev]"
+-e .[dev]
